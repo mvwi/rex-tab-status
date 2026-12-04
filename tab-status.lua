@@ -24,7 +24,8 @@ local state_dir = (os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") .. "/.local
 local seen_path = state_dir .. "/tab-status.json"
 
 -- Seen state, shared by the script and the cmd+u action through a file:
--- { [window_id] = { seen = "2026-11-18T07:09:57", unread = true?, from_title = true? } }
+-- { [window_id] = { seen = "2026-11-18T07:09:57", unread = true?, from_title = true?, was_working = true? } }
+-- was_working: set when a block in this window had "working" state; used to infer "done" when status clears
 local function load_seen()
   local f = io.open(seen_path)
   if not f then return {} end
@@ -73,11 +74,16 @@ local function terminals(w)
 end
 
 -- The tab's most urgent record, with done records already marked seen left out.
+-- Also tracks "working" state to infer "done" when status is cleared without explicit done.
 local function worst(session_id, w, entry)
   local best
+  local has_working = false
+  local has_any_record = false
   for _, block_id in ipairs(terminals(w)) do
     local res = method(session_id, block_id, "program_status")
     for _, r in ipairs(res and res.records or {}) do
+      has_any_record = true
+      if r.state == "working" then has_working = true end
       local counts = rank[r.state] ~= nil
       if r.state == "done" and not entry.unread then
         counts = (r.updated_at or ""):sub(1, 19) > (entry.seen or "")
@@ -85,17 +91,38 @@ local function worst(session_id, w, entry)
       if counts and (not best or rank[r.state] > rank[best.state]) then best = r end
     end
   end
-  return best
+  -- Track working state for implicit done detection
+  if has_working then
+    entry.was_working = true
+  elseif not has_any_record and entry.was_working and not entry.unread then
+    -- Status cleared after working: treat as implicit "done" if not yet seen
+    local implied_done_time = entry.implied_done_at or now()
+    if not entry.implied_done_at then entry.implied_done_at = implied_done_time end
+    if implied_done_time > (entry.seen or "") then
+      best = { state = "done", updated_at = implied_done_time }
+    end
+  elseif not has_working then
+    entry.was_working = nil
+    entry.implied_done_at = nil
+  end
+  return best, entry
 end
 
 local function relabel(session_id, w, active_window_id)
   local seen = load_seen()
   local entry = seen[w.window_id] or {}
-  -- You're looking at this tab, so whatever it finished is seen, unless you marked it unread.
-  -- shortcut: "looking" means the session's active tab, even when the app shows another session; use the client's selected session once Rex exposes it.
-  if w.window_id == active_window_id and not entry.unread then entry.seen = now() end
+  local is_active = w.window_id == active_window_id and not entry.unread
 
-  local best = worst(session_id, w, entry)
+  local best
+  best, entry = worst(session_id, w, entry)
+
+  -- You're looking at this tab, so whatever it finished is seen, unless you marked it unread.
+  -- Clear was_working AFTER worst() has had a chance to use it for implied done.
+  if is_active then
+    entry.seen = now()
+    entry.was_working = nil
+    entry.implied_done_at = nil
+  end
   local current = w.label or ""
   local base = strip(current)
   local t = w.focused_block_id and method(session_id, w.focused_block_id, "title")
@@ -181,17 +208,25 @@ elseif rex.after then
   rex.on("terminal.title_changed", on_block)
 
   rex.on("active_window_changed", function(ctx, ev)
+    local window_id = ev and ev.window_id
+    if not window_id then
+      local view = view_of(ctx.session_id)
+      window_id = view and view.active_window_id
+    end
+    if not window_id then return end
     local seen = load_seen()
-    local entry = seen[ev.window_id] or {}
+    local entry = seen[window_id] or {}
     entry.unread, entry.seen = nil, now()
-    seen[ev.window_id] = entry
+    seen[window_id] = entry
     save_seen(seen)
     sweep(ctx.session_id)
   end)
 
   rex.on("window_closed", function(ctx, ev)
+    local window_id = ev and ev.window_id
+    if not window_id then return end
     local seen = load_seen()
-    seen[ev.window_id] = nil
+    seen[window_id] = nil
     save_seen(seen)
   end)
 
